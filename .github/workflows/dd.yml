@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       repo_url:
-        description: "Full Git repository URL to clone (e.g. https://github.com/owner/repo.git)"
+        description: "Public GitHub repo to clone, in owner/repo format (e.g. someuser/someproject)"
         required: true
-        default: "https://github.com/your-org/your-repo.git"
+        default: "owner/repo"
       branch:
         description: "Branch or tag to build"
         required: true
@@ -15,7 +15,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: write   # needed to create a Release in THIS repo
 
 jobs:
   build-and-release:
@@ -24,11 +24,19 @@ jobs:
       - name: Resolve inputs
         id: vars
         run: |
-          REPO_URL="${{ github.event.inputs.repo_url || format('https://github.com/{0}.git', github.repository) }}"
+          REPO="${{ github.event.inputs.repo_url || github.repository }}"
           BRANCH="${{ github.event.inputs.branch || 'main' }}"
-          echo "repo_url=$REPO_URL" >> "$GITHUB_OUTPUT"
-          echo "branch=$BRANCH"     >> "$GITHUB_OUTPUT"
-          echo "Cloning $REPO_URL @ $BRANCH"
+          echo "repo=$REPO"   >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "Will clone $REPO @ $BRANCH"
+
+      - name: Checkout TARGET repository (public)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.vars.outputs.repo }}
+          ref: ${{ steps.vars.outputs.branch }}
+          path: wede-src
+          token: ${{ github.token }}   # fine for public repos
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,34 +49,17 @@ jobs:
           go-version: "1.25"
           cache-dependency-path: wede-src/backend/go.sum
 
-      - name: Clone repository
-        run: |
-          REPO_URL="${{ steps.vars.outputs.repo_url }}"
-          BRANCH="${{ steps.vars.outputs.branch }}"
-
-          # Try branch first, then tag (git clone --branch works for both, but
-          # this gives a clearer error if the ref truly doesn't exist).
-          if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" wede-src; then
-            echo "::error::Failed to clone $REPO_URL at ref '$BRANCH'. Check that the URL and branch/tag are correct and the repo is public (or a token is configured)."
-            exit 1
-          fi
-
       - name: Build frontend
         working-directory: wede-src
         run: |
           if [ ! -f package.json ]; then
-            echo "::error::No package.json found in the repository root. The workflow expects the frontend at the repo root. Point repo_url at the correct repo, or change 'working-directory' to the frontend subfolder."
+            echo "::error::No package.json in wede-src/. If the frontend is in a subfolder, set working-directory to that subfolder."
             exit 1
           fi
           npm install
-          if ! npm run | grep -q "build:all"; then
-            echo "::error::'build:all' script not found in package.json. Available scripts:"
-            npm run
-            exit 1
-          fi
           npm run build:all
 
-      - name: Cross-compile for Windows (amd64) and Termux Android (aarch64)
+      - name: Cross-compile Windows (amd64) + Android/Termux (arm64)
         working-directory: wede-src/backend
         env:
           CGO_ENABLED: "0"
@@ -77,7 +68,7 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/wede-windows-amd64.exe ./cmd/wede
           GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o ../../dist/wede-android-arm64 ./cmd/wede
 
-      - name: Create Public GitHub Release
+      - name: Create Release in THIS repo
         id: create_release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,18 +77,16 @@ jobs:
           RELEASE_URL=$(gh release create "$TAG" dist/* \
             --repo "${{ github.repository }}" \
             --title "wede ($TAG)" \
-            --notes "Automated build with embedded frontend for Windows (amd64) and Termux Android (aarch64)." \
+            --notes "Built from ${{ steps.vars.outputs.repo }} @ ${{ steps.vars.outputs.branch }}" \
             --latest)
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Send notification to ntfy.sh/az_alerts
+      - name: Notify ntfy.sh/az_alerts
         if: success()
         run: |
-          RELEASE_URL="${{ steps.create_release.outputs.release_url }}"
           curl -s \
             -H "Title: wede Build Ready" \
             -H "Tags: package,white_check_mark" \
-            -H "Click: $RELEASE_URL" \
-            -H "Actions: view, Open Release, $RELEASE_URL" \
-            -d "Windows (amd64) and Termux Android (aarch64) binaries are live: $RELEASE_URL" \
+            -H "Click: ${{ steps.create_release.outputs.release_url }}" \
+            -d "Windows (amd64) + Android/Termux (arm64): ${{ steps.create_release.outputs.release_url }}" \
             https://ntfy.sh/az_alerts
