@@ -1,0 +1,80 @@
+name: Clone, Build, Release & Notify
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Git repository URL to clone"
+        required: true
+        default: "https://github.com"
+      branch:
+        description: "Branch or tag to build"
+        required: true
+        default: "main"
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # Required to create GitHub Releases and upload binaries
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Clone repository and build frontend
+        run: |
+          REPO_URL="${{ github.event.inputs.repo_url || 'https://github.com' }}"
+          BRANCH="${{ github.event.inputs.branch || 'main' }}"
+
+          git clone --depth 1 --branch "$BRANCH" "$REPO_URL" wede-src
+          cd wede-src
+
+          npm install
+          npm run build:all
+
+      - name: Cross-compile for Windows (amd64) and Termux Android (aarch64)
+        working-directory: wede-src/backend
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p ../../dist
+
+          # Windows amd64
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/wede-windows-amd64.exe ./cmd/wede
+
+          # Termux / Android aarch64 (arm64)
+          GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o ../../dist/wede-android-arm64 ./cmd/wede
+
+      - name: Create Public GitHub Release
+        id: create_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-$(date +'%Y%m%d-%H%M%S')"
+          RELEASE_URL=$(gh release create "$TAG" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "wede ($TAG)" \
+            --notes "Automated build with embedded frontend for Windows (amd64) and Termux Android (aarch64)." \
+            --latest)
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Send notification to ntfy.sh/az_alerts
+        run: |
+          RELEASE_URL="${{ steps.create_release.outputs.release_url }}"
+          curl -s \
+            -H "Title: wede Build Ready" \
+            -H "Tags: package,white_check_mark" \
+            -H "Click: $RELEASE_URL" \
+            -H "Actions: view, Open Release, $RELEASE_URL" \
+            -d "Windows (amd64) and Termux Android (aarch64) binaries are live: $RELEASE_URL" \
+            https://ntfy.sh/az_alerts
