@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       repo_url:
-        description: "Git repository URL to clone"
+        description: "Full Git repository URL to clone (e.g. https://github.com/owner/repo.git)"
         required: true
-        default: "https://github.com/your-org/your-repo" # Please replace with your actual repo URL
+        default: "https://github.com/your-org/your-repo.git"
       branch:
         description: "Branch or tag to build"
         required: true
@@ -21,29 +21,51 @@ jobs:
   build-and-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout target repository
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ github.event.inputs.repo_url || github.repository }}
-          ref: ${{ github.event.inputs.branch || 'main' }}
-          path: wede-src
-          # If the target repo is private, you need to pass a token with read access
-          # token: ${{ secrets.REPO_ACCESS_TOKEN }}
+      - name: Resolve inputs
+        id: vars
+        run: |
+          REPO_URL="${{ github.event.inputs.repo_url || format('https://github.com/{0}.git', github.repository) }}"
+          BRANCH="${{ github.event.inputs.branch || 'main' }}"
+          echo "repo_url=$REPO_URL" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH"     >> "$GITHUB_OUTPUT"
+          echo "Cloning $REPO_URL @ $BRANCH"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.25"
+          cache-dependency-path: wede-src/backend/go.sum
+
+      - name: Clone repository
+        run: |
+          REPO_URL="${{ steps.vars.outputs.repo_url }}"
+          BRANCH="${{ steps.vars.outputs.branch }}"
+
+          # Try branch first, then tag (git clone --branch works for both, but
+          # this gives a clearer error if the ref truly doesn't exist).
+          if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" wede-src; then
+            echo "::error::Failed to clone $REPO_URL at ref '$BRANCH'. Check that the URL and branch/tag are correct and the repo is public (or a token is configured)."
+            exit 1
+          fi
 
       - name: Build frontend
         working-directory: wede-src
         run: |
+          if [ ! -f package.json ]; then
+            echo "::error::No package.json found in the repository root. The workflow expects the frontend at the repo root. Point repo_url at the correct repo, or change 'working-directory' to the frontend subfolder."
+            exit 1
+          fi
           npm install
+          if ! npm run | grep -q "build:all"; then
+            echo "::error::'build:all' script not found in package.json. Available scripts:"
+            npm run
+            exit 1
+          fi
           npm run build:all
 
       - name: Cross-compile for Windows (amd64) and Termux Android (aarch64)
@@ -69,6 +91,7 @@ jobs:
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
 
       - name: Send notification to ntfy.sh/az_alerts
+        if: success()
         run: |
           RELEASE_URL="${{ steps.create_release.outputs.release_url }}"
           curl -s \
