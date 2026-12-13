@@ -1,42 +1,19 @@
-name: Clone, Build, Release & Notify
+name: Build, Release & Notify
 
 on:
   workflow_dispatch:
-    inputs:
-      repo_url:
-        description: "Public GitHub repo to clone, in owner/repo format (e.g. someuser/someproject)"
-        required: true
-        default: "owner/repo"
-      branch:
-        description: "Branch or tag to build"
-        required: true
-        default: "main"
   push:
     branches: [main]
 
 permissions:
-  contents: write   # needed to create a Release in THIS repo
+  contents: write   # needed to create Releases in this repo
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve inputs
-        id: vars
-        run: |
-          REPO="${{ github.event.inputs.repo_url || github.repository }}"
-          BRANCH="${{ github.event.inputs.branch || 'main' }}"
-          echo "repo=$REPO"   >> "$GITHUB_OUTPUT"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          echo "Will clone $REPO @ $BRANCH"
-
-      - name: Checkout TARGET repository (public)
+      - name: Checkout this repo
         uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.vars.outputs.repo }}
-          ref: ${{ steps.vars.outputs.branch }}
-          path: wede-src
-          token: ${{ github.token }}   # fine for public repos
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -47,28 +24,41 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-          cache-dependency-path: wede-src/backend/go.sum
+          cache-dependency-path: backend/go.sum
+
+      - name: Notify start
+        if: always()
+        run: |
+          curl -s \
+            -H "Title: wede build started" \
+            -H "Tags: hammer" \
+            -d "Building ${{ github.repository }} @ ${{ github.sha }} on ${{ github.ref_name }}" \
+            https://ntfy.sh/az_alerts
 
       - name: Build frontend
-        working-directory: wede-src
         run: |
           if [ ! -f package.json ]; then
-            echo "::error::No package.json in wede-src/. If the frontend is in a subfolder, set working-directory to that subfolder."
+            echo "::error::No package.json at repo root. Adjust the build steps to the actual frontend folder."
             exit 1
           fi
           npm install
+          if ! npm run | grep -q "build:all"; then
+            echo "::error::'build:all' script not found. Available scripts:"
+            npm run
+            exit 1
+          fi
           npm run build:all
 
       - name: Cross-compile Windows (amd64) + Android/Termux (arm64)
-        working-directory: wede-src/backend
+        working-directory: backend
         env:
           CGO_ENABLED: "0"
         run: |
-          mkdir -p ../../dist
-          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/wede-windows-amd64.exe ./cmd/wede
-          GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o ../../dist/wede-android-arm64 ./cmd/wede
+          mkdir -p ../dist
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../dist/wede-windows-amd64.exe ./cmd/wede
+          GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o ../dist/wede-android-arm64 ./cmd/wede
 
-      - name: Create Release in THIS repo
+      - name: Create Release in this repo
         id: create_release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,16 +67,27 @@ jobs:
           RELEASE_URL=$(gh release create "$TAG" dist/* \
             --repo "${{ github.repository }}" \
             --title "wede ($TAG)" \
-            --notes "Built from ${{ steps.vars.outputs.repo }} @ ${{ steps.vars.outputs.branch }}" \
+            --notes "Automated build of ${{ github.sha }} for Windows (amd64) and Termux Android (aarch64)." \
             --latest)
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Notify ntfy.sh/az_alerts
+      - name: Notify success
         if: success()
         run: |
           curl -s \
             -H "Title: wede Build Ready" \
             -H "Tags: package,white_check_mark" \
             -H "Click: ${{ steps.create_release.outputs.release_url }}" \
-            -d "Windows (amd64) + Android/Termux (arm64): ${{ steps.create_release.outputs.release_url }}" \
+            -H "Actions: view, Open Release, ${{ steps.create_release.outputs.release_url }}" \
+            -d "Windows (amd64) + Termux Android (arm64) binaries are live: ${{ steps.create_release.outputs.release_url }}" \
+            https://ntfy.sh/az_alerts
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          curl -s \
+            -H "Title: wede build FAILED" \
+            -H "Tags: x" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -d "Build failed on ${{ github.ref_name }} (${{ github.sha }}). Logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             https://ntfy.sh/az_alerts
