@@ -6,7 +6,7 @@ on:
       repo_url:
         description: "Git repository URL to clone"
         required: true
-        default: "https://github.com"
+        default: "https://github.com/your-org/your-repo" # Please replace with your actual repo URL
       branch:
         description: "Branch or tag to build"
         required: true
@@ -15,12 +15,21 @@ on:
     branches: [main]
 
 permissions:
-  contents: write # Required to create GitHub Releases and upload binaries
+  contents: write
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.repo_url || github.repository }}
+          ref: ${{ github.event.inputs.branch || 'main' }}
+          path: wede-src
+          # If the target repo is private, you need to pass a token with read access
+          # token: ${{ secrets.REPO_ACCESS_TOKEN }}
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -31,14 +40,9 @@ jobs:
         with:
           go-version: "1.25"
 
-      - name: Clone repository and build frontend
+      - name: Build frontend
+        working-directory: wede-src
         run: |
-          REPO_URL="${{ github.event.inputs.repo_url || 'https://github.com' }}"
-          BRANCH="${{ github.event.inputs.branch || 'main' }}"
-
-          git clone --depth 1 --branch "$BRANCH" "$REPO_URL" wede-src
-          cd wede-src
-
           npm install
           npm run build:all
 
@@ -48,11 +52,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           mkdir -p ../../dist
-
-          # Windows amd64
           GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/wede-windows-amd64.exe ./cmd/wede
-
-          # Termux / Android aarch64 (arm64)
           GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o ../../dist/wede-android-arm64 ./cmd/wede
 
       - name: Create Public GitHub Release
